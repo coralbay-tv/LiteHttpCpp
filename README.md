@@ -1,10 +1,10 @@
 # LiteHttpCpp
 
-LiteHttpCpp is an HTTP/1.1 and HTTPS client/server library for C++23,
-derived from [Simple-Web-Server](https://gitlab.com/eidheim/Simple-Web-Server) by
-Ole Christian Eidheim. This fork focuses on HTTP framing correctness, predictable
-connection handling, and regression-tested fixes while retaining a straightforward
-Asio-based API.
+LiteHttpCpp is an HTTP/1.1 and HTTPS client/server library for C++23. It is a
+fork of [Simple-Web-Server](https://gitlab.com/eidheim/Simple-Web-Server),
+originally created by **Ole Christian Eidheim**. LiteHttpCpp focuses on HTTP
+framing correctness, predictable connection handling, and regression-tested
+fixes while retaining a straightforward Asio-based API.
 
 The public namespace is `litehttp`, headers are included as
 `<litehttpcpp/server_http.hpp>`, and the CMake target is
@@ -341,7 +341,7 @@ conversions avoid dynamic allocation, including on first use. The former
 `status_code_strings()` map accessor has been removed. Callers needing an owning
 string can explicitly construct `std::string` from the returned view.
 
-## Documentation, provenance, and contributing
+## Documentation
 
 The public headers document the API. If Doxygen is installed, generate local
 reference documentation from the repository root with:
@@ -354,11 +354,17 @@ doxygen docs/Doxyfile
 is a historical reference for the original API and namespace. Local code and
 examples describe this fork's current API.
 
-LiteHttpCpp derives from Simple-Web-Server, copyright 2014–2020 Ole Christian
-Eidheim, under the [MIT license](LICENSE). The original copyright and license text
-are preserved. The imported upstream release/commit has not yet been recorded in
-this repository; this README does not claim comparison with upstream's current
-branch.
+## Upstream credit and license
+
+Simple-Web-Server provides the original HTTP and HTTPS clients, servers, and
+examples that LiteHttpCpp builds on. The [MIT license](LICENSE) includes the full
+upstream license and the 2014–2020 copyright notice for Ole Christian Eidheim.
+The exact upstream revision used for the initial import is unknown.
+
+Eidheim described the original project in the [Journal of Open Source Software](https://doi.org/10.21105/joss.01592)
+in 2019.
+
+## Contributing
 
 Contributions should include a reproducing regression test for protocol changes.
 Please run the relevant tests and describe changes in behaviour and compatibility.
