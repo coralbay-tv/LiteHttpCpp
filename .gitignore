@@ -1,0 +1,31 @@
+# https://github.com/github/gitignore/blob/master/CMake.gitignore
+CMakeCache.txt
+CMakeFiles
+CMakeScripts
+Makefile
+cmake_install.cmake
+install_manifest.txt
+*.cmake
+#Additions to https://github.com/github/gitignore/blob/master/CMake.gitignore
+build/
+build-*/
+/cmake-build-*/
+compile_commands.json
+.cache
+.usages_clang
+
+*.crt
+*.key
+
+# executables
+litehttpcpp_http_example
+litehttpcpp_https_example
+litehttpcpp_*_test
+litehttpcpp_fuzz_*
+
+# Visual Studio 2015/2017 cache/options directory
+.vs
+
+doxygen_output
+
+.idea/*
