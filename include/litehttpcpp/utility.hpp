@@ -59,7 +59,9 @@ namespace litehttp {
       return case_insensitive_equal(str1, str2);
     }
   };
-  // Based on https://stackoverflow.com/questions/2590677/how-do-i-combine-hash-values-in-c0x/2595226#2595226
+  // Uses the hash_combine formula documented in Boost 1.36:
+  // https://www.boost.org/doc/libs/1_36_0/doc/html/hash/reference.html
+  // Simple-Web-Server cites Karl von Moor's explanation at https://stackoverflow.com/a/2595226.
   class CaseInsensitiveHash {
   public:
     std::size_t operator()(const std::string &str) const noexcept {
