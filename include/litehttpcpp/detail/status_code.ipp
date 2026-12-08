@@ -4,7 +4,7 @@
 #include <litehttpcpp/status_code.hpp>
 
 namespace litehttp {
-  LITEHTTPCPP_IMPL StatusCode status_code(const std::string &status_code_string) noexcept {
+  LITEHTTPCPP_IMPL StatusCode status_code(const std::string_view status_code_string) noexcept {
     if(status_code_string.size() < 3)
       return StatusCode::unknown;
 

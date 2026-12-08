@@ -71,7 +71,7 @@ namespace litehttp {
     server_error_network_authentication_required
   };
 
-  LITEHTTPCPP_API StatusCode status_code(const std::string &status_code_string) noexcept;
+  LITEHTTPCPP_API StatusCode status_code(std::string_view status_code_string) noexcept;
 
   LITEHTTPCPP_API std::string_view status_code(StatusCode status_code_enum) noexcept;
 } // namespace litehttp
