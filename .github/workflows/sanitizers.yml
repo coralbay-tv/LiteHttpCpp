@@ -1,0 +1,97 @@
+name: Sanitizers
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CXX: clang++-21
+
+jobs:
+  ubsan:
+    name: UBSan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libboost-dev libclang-rt-21-dev libssl-dev llvm-21
+      - name: Configure and build
+        run: |
+          cmake -S . -B build-ubsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON \
+            -DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST \
+            -DCMAKE_CXX_FLAGS='-O1 -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer'
+          cmake --build build-ubsan --parallel 4
+      - name: Run tests
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1
+          UBSAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-21
+        run: ctest --test-dir build-ubsan --output-on-failure --no-tests=error --parallel 4
+
+  msan:
+    name: MSan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libboost-dev libclang-rt-21-dev llvm-21
+      - name: Build an instrumented libc++
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=llvm-project-21.1.8.src.tar.xz
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/$archive"
+          sha256sum --check - <<< "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142  $archive"
+          tar -xf "$archive"
+          cmake -S llvm-project-21.1.8.src/runtimes -B llvm-runtimes-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-21 \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/msan-libcxx" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DLLVM_ENABLE_RUNTIMES='libcxx;libcxxabi' \
+            -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
+            -DLLVM_USE_SANITIZER=MemoryWithOrigins \
+            -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLIBCXX_INCLUDE_BENCHMARKS=OFF
+          cmake --build llvm-runtimes-build --parallel 4
+          cmake --install llvm-runtimes-build
+      - name: Configure and build
+        run: |
+          libcxx="$RUNNER_TEMP/msan-libcxx"
+          # The system OpenSSL is uninstrumented.
+          # MSan supplies its own operator new and delete.
+          cmake -S . -B build-msan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_TESTING=ON \
+            -DUSE_OPENSSL=OFF \
+            -DLITEHTTPCPP_SKIP_ALLOCATION_CHECKS=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON \
+            -DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST \
+            -DCMAKE_CXX_FLAGS="-O1 -fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer -stdlib=libc++ -isystem $libcxx/include/c++/v1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L$libcxx/lib -Wl,-rpath,$libcxx/lib"
+          cmake --build build-msan --parallel 4
+      - name: Run tests
+        env:
+          MSAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-21
+        run: ctest --test-dir build-msan --output-on-failure --no-tests=error --parallel 4
