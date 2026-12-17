@@ -1,4 +1,5 @@
-# https://github.com/github/gitignore/blob/master/CMake.gitignore
+# CMake patterns from github/gitignore (CC0 1.0)
+# https://github.com/github/gitignore/blob/main/CMake.gitignore
 CMakeCache.txt
 CMakeFiles
 CMakeScripts
@@ -6,7 +7,7 @@ Makefile
 cmake_install.cmake
 install_manifest.txt
 *.cmake
-#Additions to https://github.com/github/gitignore/blob/master/CMake.gitignore
+# Additional build patterns
 build/
 build-*/
 /cmake-build-*/

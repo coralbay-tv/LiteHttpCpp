@@ -3,17 +3,11 @@
 
 #include "config.hpp"
 #include <cmath>
-#include <iomanip>
-#include <istream>
-#include <memory>
-#include <sstream>
+#include <iosfwd>
 #include <string>
-#include <vector>
+#include <string_view>
 
-#include <openssl/buffer.h>
 #include <openssl/evp.h>
-#include <openssl/md5.h>
-#include <openssl/sha.h>
 
 namespace litehttp {
 // TODO 2017: remove workaround for MSVS 2012
@@ -30,41 +24,41 @@ namespace litehttp {
     class Base64 {
     public:
       /// Returns Base64 encoded string from input string.
-      static LITEHTTPCPP_API std::string encode(const std::string &input) noexcept;
+      static LITEHTTPCPP_API std::string encode(std::string_view input) noexcept;
 
       /// Returns Base64 decoded string from base64 input.
-      static LITEHTTPCPP_API std::string decode(const std::string &base64) noexcept;
+      static LITEHTTPCPP_API std::string decode(std::string_view base64) noexcept;
     };
 
     /// Returns hex string from bytes in input string.
-    static LITEHTTPCPP_API std::string to_hex_string(const std::string &input) noexcept;
+    static LITEHTTPCPP_API std::string to_hex_string(std::string_view input) noexcept;
 
     /// Return hash value using specific EVP_MD from input string.
-    static LITEHTTPCPP_API std::string message_digest(const std::string &str, const EVP_MD *evp_md, std::size_t digest_length) noexcept;
+    static LITEHTTPCPP_API std::string message_digest(std::string_view str, const EVP_MD *evp_md, std::size_t digest_length) noexcept;
 
     /// Return hash value using specific EVP_MD from input stream.
     static LITEHTTPCPP_API std::string stream_digest(std::istream &stream, const EVP_MD *evp_md, std::size_t digest_length) noexcept;
 
     /// Returns md5 hash value from input string.
-    static LITEHTTPCPP_API std::string md5(const std::string &input, std::size_t iterations = 1) noexcept;
+    static LITEHTTPCPP_API std::string md5(std::string_view input, std::size_t iterations = 1) noexcept;
 
     /// Returns md5 hash value from input stream.
     static LITEHTTPCPP_API std::string md5(std::istream &stream, std::size_t iterations = 1) noexcept;
 
     /// Returns sha1 hash value from input string.
-    static LITEHTTPCPP_API std::string sha1(const std::string &input, std::size_t iterations = 1) noexcept;
+    static LITEHTTPCPP_API std::string sha1(std::string_view input, std::size_t iterations = 1) noexcept;
 
     /// Returns sha1 hash value from input stream.
     static LITEHTTPCPP_API std::string sha1(std::istream &stream, std::size_t iterations = 1) noexcept;
 
     /// Returns sha256 hash value from input string.
-    static LITEHTTPCPP_API std::string sha256(const std::string &input, std::size_t iterations = 1) noexcept;
+    static LITEHTTPCPP_API std::string sha256(std::string_view input, std::size_t iterations = 1) noexcept;
 
     /// Returns sha256 hash value from input stream.
     static LITEHTTPCPP_API std::string sha256(std::istream &stream, std::size_t iterations = 1) noexcept;
 
     /// Returns sha512 hash value from input string.
-    static LITEHTTPCPP_API std::string sha512(const std::string &input, std::size_t iterations = 1) noexcept;
+    static LITEHTTPCPP_API std::string sha512(std::string_view input, std::size_t iterations = 1) noexcept;
 
     /// Returns sha512 hash value from input stream.
     static LITEHTTPCPP_API std::string sha512(std::istream &stream, std::size_t iterations = 1) noexcept;
@@ -79,7 +73,7 @@ namespace litehttp {
      *
      * @return The PBKDF2 derived key.
      */
-    static LITEHTTPCPP_API std::string pbkdf2(const std::string &password, const std::string &salt, int iterations, int key_size) noexcept;
+    static LITEHTTPCPP_API std::string pbkdf2(std::string_view password, std::string_view salt, int iterations, int key_size) noexcept;
   };
 } // namespace litehttp
 #ifndef LITEHTTPCPP_COMPILED

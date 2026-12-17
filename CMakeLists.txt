@@ -23,7 +23,12 @@ if(LITEHTTPCPP_LIBRARY_TYPE STREQUAL "HEADER_ONLY")
     add_library(litehttpcpp INTERFACE)
     set(LITEHTTPCPP_USAGE INTERFACE)
 else()
-    add_library(litehttpcpp ${LITEHTTPCPP_LIBRARY_TYPE} src/utility.cpp src/status_code.cpp src/router.cpp)
+    add_library(litehttpcpp ${LITEHTTPCPP_LIBRARY_TYPE}
+        src/utility.cpp
+        src/status_code.cpp
+        src/router.cpp
+        src/client_http.cpp
+        src/server_http.cpp)
     set(LITEHTTPCPP_USAGE PUBLIC)
     target_compile_definitions(litehttpcpp PUBLIC LITEHTTPCPP_COMPILED)
     target_compile_definitions(litehttpcpp PRIVATE LITEHTTPCPP_BUILDING_LIBRARY)
@@ -98,7 +103,9 @@ if(USE_OPENSSL)
 endif()
 if(USE_OPENSSL AND OPENSSL_FOUND)
     if(NOT LITEHTTPCPP_LIBRARY_TYPE STREQUAL "HEADER_ONLY")
-        target_sources(litehttpcpp PRIVATE src/crypto.cpp)
+        target_sources(litehttpcpp PRIVATE src/crypto.cpp
+                                           src/client_https.cpp
+                                           src/server_https.cpp)
     endif()
     target_compile_definitions(litehttpcpp ${LITEHTTPCPP_USAGE} HAVE_OPENSSL)
     target_link_libraries(litehttpcpp ${LITEHTTPCPP_USAGE} OpenSSL::SSL OpenSSL::Crypto)

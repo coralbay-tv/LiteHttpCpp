@@ -4,6 +4,7 @@
 #include <atomic>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -51,11 +52,136 @@ namespace {
     return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: " + (close ? "close" : "keep-alive") + "\r\n\r\n";
   }
 
+  TEST(ServerResponseTest, RejectsInvalidHeadersBeforeWritingResponse) {
+    test::LoopbackServer fixture;
+    const CaseInsensitiveMultimap::value_type invalid_fields[] = {
+        {"", "value"}, {"Bad Name", "value"}, {"Bad:Name", "value"}, {"X-Test", "\r"},
+        {"X-Test", "\n"}, {"X-Test", std::string(1, '\0')},
+    };
+    for(std::size_t i = 0; i < std::size(invalid_fields); ++i) {
+      fixture.server.router.get("/invalid/" + std::to_string(i), [field = invalid_fields[i]](auto response, auto) {
+        response->write("body", {{"X-Valid", "value"}, field});
+      });
+    }
+    fixture.start();
+    for(std::size_t i = 0; i < std::size(invalid_fields); ++i) {
+      SCOPED_TRACE(i);
+      EXPECT_EQ(exchange_request(fixture.port, request("/invalid/" + std::to_string(i))),
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+    }
+  }
+
+  TEST(ServerResponseTest, EventStreamMediaTypeAllowsParameters) {
+    test::LoopbackServer fixture;
+    fixture.server.router.get("/events", [](auto response, auto) {
+      response->write(CaseInsensitiveMultimap{{"Content-Type", "\tText/Event-Stream \t; charset=utf-8 "}});
+      response->send();
+      *response << "data: ready\n\n";
+    });
+    fixture.start();
+    EXPECT_EQ(exchange_request(fixture.port, request("/events")),
+              "HTTP/1.1 200 OK\r\nContent-Type: \tText/Event-Stream \t; charset=utf-8 \r\n\r\ndata: ready\n\n");
+  }
+
+  TEST(ServerResponseTest, FinalSendFollowsQueuedWritesBeforeKeepAlive) {
+    test::LoopbackServer fixture;
+    fixture.server.router.get("/stream", [](auto response, auto) {
+      response->exceptions(std::ios::badbit);
+      *response << "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nfirst";
+      response->send();
+      *response << "second";
+      response->send();
+      *response << "last";
+    });
+    fixture.server.router.get("/next", [](auto response, auto) { response->write("next"); });
+    fixture.start();
+
+    EXPECT_EQ(exchange_request(fixture.port, request("/stream", false) + request("/next")),
+              "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nfirstsecondlast"
+              "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
+  }
+
+  TEST(ServerResponseTest, RequestConnectionOptionsControlPersistence) {
+    test::LoopbackServer fixture;
+    fixture.server.router.get("/next", [](auto response, auto) { response->write("next"); });
+    fixture.start();
+    const std::string expected = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext";
+    for(const auto headers : {"Connection: close, TE\r\n",
+                              "Connection: close \t\r\n",
+                              "Connection: keep-alive\r\ncOnNeCtIoN:\tTE, ClOsE \t\r\n",
+                              "Connection: close\r\nConnection: keep-alive\r\n"}) {
+      SCOPED_TRACE(headers);
+      const auto first = std::string("GET /next HTTP/1.1\r\nHost: localhost\r\n") + headers + "\r\n";
+      EXPECT_EQ(exchange_request(fixture.port, first + request("/next")), expected);
+    }
+    const std::string persistent = "GET /next HTTP/1.0\r\nConnection: TE, keep-alive\r\n\r\n";
+    EXPECT_EQ(exchange_request(fixture.port, persistent + request("/next")), expected + expected);
+  }
+
+  TEST(ServerResponseTest, ResponseConnectionCloseStopsPipelining) {
+    test::LoopbackServer fixture;
+    fixture.server.router.get("/close", [](auto response, auto) {
+      response->write("done", {{"Connection", "TE, ClOsE \t"}});
+    });
+    fixture.server.router.get("/next", [](auto response, auto) { response->write("next"); });
+    fixture.start();
+    EXPECT_EQ(exchange_request(fixture.port, request("/close", false) + request("/next")),
+              "HTTP/1.1 200 OK\r\nConnection: TE, ClOsE \t\r\nContent-Length: 4\r\n\r\ndone");
+  }
+
+  TEST(ServerResponseTest, RequiresConnectionUpgradeOptionForHandoff) {
+    test::LoopbackServer fixture;
+    fixture.server.router.get("/next", [](auto response, auto) { response->write("next"); });
+    const std::string upgraded = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n";
+    fixture.server.on_upgrade = [&](auto &socket, auto) {
+      error_code ec;
+      asio::write(*socket, asio::buffer(upgraded), ec);
+      EXPECT_FALSE(ec) << ec.message();
+    };
+    fixture.start();
+    const std::string expected = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext";
+    for(const auto headers : {"Connection: close\r\nUpgrade: example\r\n",
+                              "Connection: close, x-upgrade\r\nUpgrade: example\r\n",
+                              "Connection: close, upgrade\r\n"}) {
+      SCOPED_TRACE(headers);
+      EXPECT_EQ(exchange_request(fixture.port, std::string("GET /next HTTP/1.1\r\nHost: localhost\r\n") + headers + "\r\n"), expected);
+    }
+    EXPECT_EQ(exchange_request(fixture.port, "GET /next HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n"), expected);
+    EXPECT_EQ(exchange_request(fixture.port, "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n"
+                                             "Connection: TE, UpGrAdE \t\r\nUpgrade: example\r\n\r\n"), upgraded);
+  }
+
   class NonSeekableStreambuf : public std::streambuf {
     char data[4] = {'t', 'e', 's', 't'};
   public:
     NonSeekableStreambuf() { setg(data, data, data + 4); }
   };
+
+  TEST(ServerResponseTest, NotModifiedOmitsAutomaticLengthAndBody) {
+    test::LoopbackServer fixture;
+    fixture.server.router.get("/empty", [](auto response, auto) {
+      response->write(StatusCode::redirection_not_modified);
+    });
+    fixture.server.router.get("/string", [](auto response, auto) {
+      response->write(StatusCode::redirection_not_modified, "data", {{"Content-Length", "4"}});
+    });
+    fixture.server.router.get("/stream", [](auto response, auto) {
+      NonSeekableStreambuf buffer;
+      std::istream content(&buffer);
+      response->write(StatusCode::redirection_not_modified, content);
+      EXPECT_EQ(content.peek(), 't');
+    });
+    fixture.server.router.get("/next", [](auto response, auto) { response->write("next"); });
+    fixture.start();
+
+    const std::string next = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext";
+    EXPECT_EQ(exchange_request(fixture.port, request("/empty", false) + request("/next")),
+              "HTTP/1.1 304 Not Modified\r\n\r\n" + next);
+    EXPECT_EQ(exchange_request(fixture.port, request("/string", false) + request("/next")),
+              "HTTP/1.1 304 Not Modified\r\nContent-Length: 4\r\n\r\n" + next);
+    EXPECT_EQ(exchange_request(fixture.port, request("/stream", false) + request("/next")),
+              "HTTP/1.1 304 Not Modified\r\n\r\n" + next);
+  }
 
   // Fail each operation independently, including tellg() after a successful
   // seek-to-end and rewind after a successful size calculation.

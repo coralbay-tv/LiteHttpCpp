@@ -71,6 +71,8 @@ namespace {
     void SetUp() override {
       auto &server = fixture.server;
       server.config.max_request_streambuf_size = 1024;
+      server.config.max_header_size = 512;
+      server.config.max_header_count = 8;
       server.config.timeout_request = 1;
       server.config.timeout_content = 1;
       server.router.post("/echo", [this](auto response, auto request) {
@@ -108,6 +110,99 @@ TEST_F(RequestFramingTest, MissingHttpVersionClosesConnection) {
     EXPECT_EQ(dispatched.load(), 0u);
     EXPECT_EQ(protocol_errors.load(), before + 1);
   }
+}
+
+TEST_F(RequestFramingTest, RejectsInvalidRequestSyntaxAndHost) {
+  const std::vector<std::string> invalid = {
+      "GET /next HTTP/1.1\r\n\r\n",
+      "GET /next HTTP/1.1\r\nHost:\t \r\n\r\n",
+      "GET /next HTTP/1.1\r\nHost: localhost\r\nhost: localhost\r\n\r\n",
+      "G(T /next HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      "GET /ne\txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      "GET /next?q=\x7f HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      "GET /next HTTP/1.1\nHost: localhost\n\n",
+      "GET /next HTTP/1.1\r\nHost: localhost\n\r\n",
+      "GET  HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  };
+  for(const auto &wire : invalid) {
+    SCOPED_TRACE(::testing::PrintToString(wire));
+    const auto result = exchange_request(port, wire);
+    EXPECT_FALSE(result.timed_out);
+    EXPECT_EQ(result.response, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  }
+  EXPECT_EQ(dispatched.load(), 0u);
+  EXPECT_EQ(protocol_errors.load(), invalid.size());
+  const auto legacy = exchange_request(port, "GET /next HTTP/1.0\r\n\r\n");
+  EXPECT_FALSE(legacy.timed_out);
+  EXPECT_EQ(legacy.response, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
+}
+
+TEST_F(RequestFramingTest, RejectsUnsupportedHttpVersionBeforeReadingBody) {
+  const auto result = exchange_request(port, "POST /echo HTTP/9.9\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n");
+  EXPECT_FALSE(result.timed_out);
+  EXPECT_EQ(result.response, "HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  EXPECT_EQ(dispatched.load(), 0u);
+}
+
+TEST_F(RequestFramingTest, LimitsHeaderBytesAndFieldCountIndependentlyOfBody) {
+  const auto &config = fixture.server.config;
+  const std::string field = prefix + "Content-Length: 600\r\nX-Test: ";
+  const std::string body(600, 'x');
+  const std::string padding(config.max_header_size - field.size() - 4, 'a');
+  const auto valid = exchange_request(port, field + padding + "\r\n\r", {"\n" + body + next});
+  EXPECT_FALSE(valid.timed_out);
+  EXPECT_EQ(valid.response, "HTTP/1.1 200 OK\r\nContent-Length: 600\r\n\r\n" + body +
+                           "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
+
+  std::string repeated = prefix;
+  for(std::size_t i = 2; i < config.max_header_count; ++i)
+    repeated += "X-Test: same\r\n";
+  const auto exact_count = exchange_request(port, repeated + "\r\n" + next);
+  EXPECT_FALSE(exact_count.timed_out);
+  EXPECT_EQ(exact_count.response, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                                  "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
+
+  const std::string rejected = "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+  for(const auto &wire : {field + padding + "a\r\n\r\n", repeated + "X-Test: extra\r\n\r\n"}) {
+    const auto result = exchange_request(port, wire);
+    EXPECT_FALSE(result.timed_out);
+    EXPECT_EQ(result.response, rejected);
+  }
+  // Apply the same byte limit to subsequent requests on a persistent connection.
+  const auto pipelined = exchange_request(port, prefix + "\r\n" + field + padding + "a\r\n\r\n");
+  EXPECT_FALSE(pipelined.timed_out);
+  EXPECT_EQ(pipelined.response, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" + rejected);
+  EXPECT_EQ(dispatched.load(), 5u);
+  EXPECT_EQ(size_errors.load(), 3u);
+}
+
+TEST(ServerConnectionLimitTest, DropsExcessConnectionsAndReusesCapacity) {
+  test::LoopbackServer fixture;
+  fixture.server.config.max_connections = 1;
+  fixture.server.router.get("/next", [](auto response, auto) { response->write("next"); });
+  fixture.start();
+  io_context context;
+  const asio::ip::tcp::endpoint endpoint(asio::ip::address_v4::loopback(), fixture.port);
+  HTTP held(context);
+  held.connect(endpoint);
+  const std::string first = "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  asio::write(held, asio::buffer(first));
+  asio::streambuf buffer;
+  asio::read_until(held, buffer, "\r\n\r\n");
+
+  HTTP excess(context);
+  excess.connect(endpoint);
+  char byte;
+  error_code ec;
+  EXPECT_EQ(excess.read_some(asio::buffer(&byte, 1), ec), 0u);
+  EXPECT_TRUE(ec == error::eof || ec == error::connection_reset) << ec.message();
+
+  held.shutdown(HTTP::shutdown_send);
+  asio::read(held, buffer, ec);
+  ASSERT_EQ(ec, error::eof);
+  const auto result = exchange_request(fixture.port, "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  EXPECT_FALSE(result.timed_out);
+  EXPECT_EQ(result.response, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
 }
 
 TEST_F(RequestFramingTest, InvalidHeadersRejected) {
@@ -282,6 +377,29 @@ TEST_F(RequestFramingTest, OversizedBodyReturns413) {
     EXPECT_EQ(dispatched.load(), 0u);
     EXPECT_EQ(size_errors.load(), before + 1);
   }
+}
+
+TEST(ServerStartTest, InvalidAddressThrows) {
+  Server<HTTP> server;
+  server.config.address = "localhost";
+  server.config.port = 0;
+  EXPECT_THROW(server.start(), system_error);
+}
+
+TEST(ServerStartTest, CanRetryAfterBindFailure) {
+  io_context context;
+  asio::ip::tcp::acceptor occupied(context, {asio::ip::address_v4::loopback(), 0});
+  test::LoopbackServer fixture;
+  fixture.server.config.port = occupied.local_endpoint().port();
+  fixture.server.router.get("/next", [](auto response, auto) { response->write("next"); });
+  EXPECT_THROW(fixture.server.start(), system_error);
+  occupied.close();
+
+  ASSERT_NO_THROW(fixture.start());
+  EXPECT_EQ(fixture.port, fixture.server.config.port);
+  const auto result = exchange_request(fixture.port, "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  EXPECT_FALSE(result.timed_out);
+  EXPECT_EQ(result.response, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
 }
 
 TEST(AcceptBackoffTest, StopsPendingRetryAndAllowsRetryAfterRestart) {

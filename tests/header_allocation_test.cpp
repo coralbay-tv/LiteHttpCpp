@@ -21,7 +21,8 @@ TEST(HeaderAllocationTest, WriteHeaderZeroAllocations) {
           CaseInsensitiveMultimap{{"ETag", "revision-1"}},
           CaseInsensitiveMultimap{{"TRANSFER-encoding", "CHUNKED"}},
           CaseInsensitiveMultimap{{"Transfer-Encoding", "\tCHUNKED \t"}},
-          CaseInsensitiveMultimap{{"Content-Type", "TEXT/EVENT-STREAM"}},
+          CaseInsensitiveMultimap{{"Content-Type", "TEXT/EVENT-STREAM; charset=utf-8"}},
+          CaseInsensitiveMultimap{{"Connection", "TE, close"}},
           CaseInsensitiveMultimap{{"Content-Type", "text/plain"}},
           CaseInsensitiveMultimap{{"Content-Length", "5"}}}) {
     SCOPED_TRACE(::testing::PrintToString(header));
@@ -30,12 +31,12 @@ TEST(HeaderAllocationTest, WriteHeaderZeroAllocations) {
       Response response(Response::PassKey{}, nullptr, 0);
       // Exclude buffer growth and one-time numeric-formatting setup from the check.
       response.streambuf->prepare(4096);
-      response.write_header(StatusCode::success_ok, {}, 5);
+      response.write(StatusCode::success_ok, "hello");
       response.streambuf->consume(response.streambuf->size());
       std::size_t allocations;
       {
         test::AllocationScope scope;
-        response.write_header(status, header, 5);
+        response.write(status, "hello", header);
         allocations = scope.count();
       }
       if constexpr(LITEHTTPCPP_HAS_ALLOCATION_COUNTER) {

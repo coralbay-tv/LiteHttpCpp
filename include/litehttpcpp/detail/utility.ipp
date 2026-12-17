@@ -2,20 +2,20 @@
 #define LITEHTTPCPP_DETAIL_UTILITY_IPP
 
 #include <litehttpcpp/utility.hpp>
+#include <charconv>
+#include <ctime>
+#include <istream>
+#include <mutex>
+#include <utility>
 
 namespace litehttp {
   namespace detail {
-    inline bool is_http_token_char(char c) noexcept {
-      return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-             std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
-    }
-
     inline std::size_t header_field_colon(std::string_view line) noexcept {
       const auto colon = line.find(':');
       if(colon == 0 || colon == std::string_view::npos)
         return std::string_view::npos;
       const auto name = line.substr(0, colon);
-      if(!std::all_of(name.begin(), name.end(), is_http_token_char))
+      if(!std::ranges::all_of(name, is_http_token_char))
         return std::string_view::npos;
       for(const char raw : line.substr(colon + 1)) {
         const auto c = static_cast<unsigned char>(raw);
@@ -25,21 +25,33 @@ namespace litehttp {
       return colon;
     }
 
-    inline bool parse_header_fields(std::istream &stream, CaseInsensitiveMultimap &header) {
+    inline RequestMessage::ParseResult parse_header_fields(std::istream &stream, CaseInsensitiveMultimap &header,
+                                                          std::size_t max_count, bool require_crlf) {
+      using Result = RequestMessage::ParseResult;
       header.clear();
       std::string line;
       while(std::getline(stream, line)) {
         if(line.ends_with('\r'))
           line.pop_back();
+        else if(require_crlf)
+          return Result::malformed;
+        if(require_crlf && stream.eof())
+          return Result::malformed;
         if(line.empty())
-          return true;
+          return Result::success;
+        if(header.size() == max_count)
+          return Result::too_many_headers;
         const auto colon = header_field_colon(line);
         if(colon == std::string_view::npos)
-          return false;
-        const auto value_start = line.find_first_not_of(' ', colon + 1);
-        header.emplace(line.substr(0, colon), value_start == std::string::npos ? std::string{} : line.substr(value_start));
+          return Result::malformed;
+        const std::string_view field(line);
+        header.emplace(field.substr(0, colon), trim_http_whitespace(field.substr(colon + 1)));
       }
-      return !stream.bad();
+      return !require_crlf && !stream.bad() ? Result::success : Result::malformed;
+    }
+
+    inline bool parse_header_fields(std::istream &stream, CaseInsensitiveMultimap &header) {
+      return parse_header_fields(stream, header, header.max_size(), false) == RequestMessage::ParseResult::success;
     }
 
     inline void skip_http_whitespace(std::string_view &value) noexcept {
@@ -47,7 +59,7 @@ namespace litehttp {
     }
 
     inline std::string_view take_http_token(std::string_view &value) noexcept {
-      const auto end = std::find_if_not(value.begin(), value.end(), is_http_token_char);
+      const auto end = std::ranges::find_if_not(value, is_http_token_char);
       const auto token = value.substr(0, static_cast<std::size_t>(end - value.begin()));
       value.remove_prefix(token.size());
       return token;
@@ -93,7 +105,7 @@ namespace litehttp {
     return result;
   }
 
-  LITEHTTPCPP_IMPL std::string Percent::decode(const std::string &value) noexcept {
+  LITEHTTPCPP_IMPL std::string Percent::decode(std::string_view value) noexcept {
     std::string result;
     result.reserve(value.size() / 3 + (value.size() % 3)); // Minimum size of result
 
@@ -118,44 +130,32 @@ namespace litehttp {
   LITEHTTPCPP_IMPL std::string QueryString::create(const CaseInsensitiveMultimap &fields) noexcept {
     std::string result;
 
-    bool first = true;
-    for(auto &field : fields) {
-      result += (!first ? "&" : "") + field.first + '=' + Percent::encode(field.second);
-      first = false;
+    for(const auto &field : fields) {
+      if(!result.empty())
+        result += '&';
+      result += field.first;
+      result += '=';
+      result += Percent::encode(field.second);
     }
 
     return result;
   }
 
-  LITEHTTPCPP_IMPL CaseInsensitiveMultimap QueryString::parse(const std::string &query_string) noexcept {
+  LITEHTTPCPP_IMPL CaseInsensitiveMultimap QueryString::parse(std::string_view query_string) noexcept {
     CaseInsensitiveMultimap result;
 
-    if(query_string.empty())
-      return result;
-
-    std::size_t name_pos = 0;
-    auto name_end_pos = std::string::npos;
-    auto value_pos = std::string::npos;
-    for(std::size_t c = 0; c < query_string.size(); ++c) {
-      if(query_string[c] == '&') {
-        if (auto name = query_string.substr(name_pos, (name_end_pos == std::string::npos ? c : name_end_pos) - name_pos); !name.empty()) {
-          auto value = value_pos == std::string::npos ? std::string() : query_string.substr(value_pos, c - value_pos);
-          result.emplace(std::move(name), Percent::decode(value));
-        }
-        name_pos = c + 1;
-        name_end_pos = std::string::npos;
-        value_pos = std::string::npos;
+    while(!query_string.empty()) {
+      const auto separator = query_string.find('&');
+      const auto field = query_string.substr(0, separator);
+      const auto equals = field.find('=');
+      const auto name = field.substr(0, equals);
+      if(!name.empty()) {
+        const auto value = equals == std::string_view::npos ? std::string_view{} : field.substr(equals + 1);
+        result.emplace(name, Percent::decode(value));
       }
-      else if(query_string[c] == '=' && name_end_pos == std::string::npos) {
-        name_end_pos = c;
-        value_pos = c + 1;
-      }
-    }
-    if(name_pos < query_string.size()) {
-      if(auto name = query_string.substr(name_pos, (name_end_pos == std::string::npos ? std::string::npos : name_end_pos - name_pos)); !name.empty()) {
-        auto value = value_pos >= query_string.size() ? std::string() : query_string.substr(value_pos);
-        result.emplace(std::move(name), Percent::decode(value));
-      }
+      if(separator == std::string_view::npos)
+        break;
+      query_string.remove_prefix(separator + 1);
     }
 
     return result;
@@ -188,7 +188,7 @@ namespace litehttp {
 
   LITEHTTPCPP_IMPL HttpHeader::TransferEncoding HttpHeader::parse_transfer_encoding(const CaseInsensitiveMultimap &header) {
     bool chunked = false, unsupported = false;
-    const auto [first, last] = header.equal_range("Transfer-Encoding");
+    const auto [first, last] = header.equal_range(std::string_view("Transfer-Encoding"));
     for(auto field = first; field != last; ++field) {
       std::string_view value(field->second);
       do {
@@ -275,28 +275,28 @@ namespace litehttp {
     return result;
   }
 
-  LITEHTTPCPP_IMPL CaseInsensitiveMultimap HttpHeader::FieldValue::SemicolonSeparatedAttributes::parse(const std::string &value) {
+  LITEHTTPCPP_IMPL CaseInsensitiveMultimap HttpHeader::FieldValue::SemicolonSeparatedAttributes::parse(std::string_view value) {
     CaseInsensitiveMultimap result;
 
-    std::size_t name_start_pos = std::string::npos;
-    std::size_t name_end_pos = std::string::npos;
-    std::size_t value_start_pos = std::string::npos;
+    std::size_t name_start_pos = std::string_view::npos;
+    std::size_t name_end_pos = std::string_view::npos;
+    std::size_t value_start_pos = std::string_view::npos;
     for(std::size_t c = 0; c < value.size(); ++c) {
-      if(name_start_pos == std::string::npos) {
+      if(name_start_pos == std::string_view::npos) {
         if(value[c] != ' ' && value[c] != ';')
           name_start_pos = c;
       }
       else {
-        if(name_end_pos == std::string::npos) {
+        if(name_end_pos == std::string_view::npos) {
           if(value[c] == ';') {
             result.emplace(value.substr(name_start_pos, c - name_start_pos), std::string());
-            name_start_pos = std::string::npos;
+            name_start_pos = std::string_view::npos;
           }
           else if(value[c] == '=')
             name_end_pos = c;
         }
         else {
-          if(value_start_pos == std::string::npos) {
+          if(value_start_pos == std::string_view::npos) {
             if(value[c] == '"' && c + 1 < value.size())
               value_start_pos = c + 1;
             else
@@ -304,17 +304,17 @@ namespace litehttp {
           }
           else if(value[c] == '"' || value[c] == ';') {
             result.emplace(value.substr(name_start_pos, name_end_pos - name_start_pos), Percent::decode(value.substr(value_start_pos, c - value_start_pos)));
-            name_start_pos = std::string::npos;
-            name_end_pos = std::string::npos;
-            value_start_pos = std::string::npos;
+            name_start_pos = std::string_view::npos;
+            name_end_pos = std::string_view::npos;
+            value_start_pos = std::string_view::npos;
           }
         }
       }
     }
-    if(name_start_pos != std::string::npos) {
-      if(name_end_pos == std::string::npos)
+    if(name_start_pos != std::string_view::npos) {
+      if(name_end_pos == std::string_view::npos)
         result.emplace(value.substr(name_start_pos), std::string());
-      else if(value_start_pos != std::string::npos) {
+      else if(value_start_pos != std::string_view::npos) {
         if(value.back() == '"')
           result.emplace(value.substr(name_start_pos, name_end_pos - name_start_pos), Percent::decode(value.substr(value_start_pos, value.size() - 1)));
         else
@@ -326,82 +326,74 @@ namespace litehttp {
   }
 
   LITEHTTPCPP_IMPL bool RequestMessage::parse(std::istream &stream, std::string &method, std::string &path, std::string &query_string, std::string &version, CaseInsensitiveMultimap &header) noexcept {
+    return parse_with_header_limit(stream, method, path, query_string, version, header, header.max_size()) == ParseResult::success;
+  }
+
+  LITEHTTPCPP_IMPL RequestMessage::ParseResult RequestMessage::parse_with_header_limit(std::istream &stream, std::string &method, std::string &path, std::string &query_string,
+                                                                                    std::string &version, CaseInsensitiveMultimap &header, std::size_t max_header_count) noexcept {
     std::string line;
-    std::size_t method_end;
-    if(getline(stream, line) && (method_end = line.find(' ')) != std::string::npos) {
-      if(line.ends_with('\r'))
-        line.pop_back();
-      method = line.substr(0, method_end);
+    if(!std::getline(stream, line) || stream.eof() || !line.ends_with('\r'))
+      return ParseResult::malformed;
+    line.pop_back();
+    const std::string_view request_line(line);
+    const auto method_end = request_line.find(' ');
+    if(method_end == 0 || method_end == std::string_view::npos)
+      return ParseResult::malformed;
+    const auto method_token = request_line.substr(0, method_end);
+    if(!std::ranges::all_of(method_token, detail::is_http_token_char))
+      return ParseResult::malformed;
+    const auto target_end = request_line.find(' ', method_end + 1);
+    if(target_end == method_end + 1 || target_end == std::string_view::npos)
+      return ParseResult::malformed;
+    const auto target = request_line.substr(method_end + 1, target_end - method_end - 1);
+    if(std::ranges::any_of(target, [](unsigned char c) { return c <= 32 || c == 127; }))
+      return ParseResult::malformed;
 
-      std::size_t query_start = std::string::npos;
-      std::size_t path_and_query_string_end = std::string::npos;
-      for(std::size_t i = method_end + 1; i < line.size(); ++i) {
-        if(line[i] == '?' && (i + 1) < line.size() && query_start == std::string::npos)
-          query_start = i + 1;
-        else if(line[i] == ' ') {
-          path_and_query_string_end = i;
-          break;
-        }
-      }
-      if(path_and_query_string_end != std::string::npos) {
-        if(query_start != std::string::npos) {
-          path = line.substr(method_end + 1, query_start - method_end - 2);
-          query_string = line.substr(query_start, path_and_query_string_end - query_start);
-        }
-        else
-          path = line.substr(method_end + 1, path_and_query_string_end - method_end - 1);
+    const auto protocol = request_line.substr(target_end + 1);
+    if(protocol.size() != 8 || !protocol.starts_with("HTTP/") || protocol[6] != '.' ||
+       protocol[5] < '0' || protocol[5] > '9' || protocol[7] < '0' || protocol[7] > '9')
+      return ParseResult::malformed;
 
-        constexpr std::string_view protocol_prefix = "HTTP/";
-        const auto protocol = std::string_view(line).substr(path_and_query_string_end + 1);
-        if(!protocol.starts_with(protocol_prefix))
-          return false;
-        const auto http_version = protocol.substr(protocol_prefix.size());
-        if(http_version.size() != 3 || http_version[1] != '.' ||
-           http_version[0] < '0' || http_version[0] > '9' ||
-           http_version[2] < '0' || http_version[2] > '9')
-          return false;
-        version = http_version;
-
-        return detail::parse_header_fields(stream, header);
-      }
-    }
-    return false;
+    const auto query_start = target.find('?');
+    method = method_token;
+    path = target.substr(0, query_start);
+    query_string = query_start == std::string_view::npos ? std::string_view{} : target.substr(query_start + 1);
+    version = protocol.substr(5);
+    return detail::parse_header_fields(stream, header, max_header_count, true);
   }
 
   LITEHTTPCPP_IMPL bool ResponseMessage::parse(std::istream &stream, std::string &version, std::string &status_code, CaseInsensitiveMultimap &header) noexcept {
     std::string line;
-    std::size_t version_end;
-    if(getline(stream, line) && (version_end = line.find(' ')) != std::string::npos) {
-      if(5 < line.size())
-        version = line.substr(5, version_end - 5);
-      else
-        return false;
-      if((version_end + 1) < line.size())
-        status_code = line.substr(version_end + 1, line.size() - (version_end + 1) - (line.back() == '\r' ? 1 : 0));
-      else
-        return false;
+    if(!std::getline(stream, line))
+      return false;
 
-      return detail::parse_header_fields(stream, header);
-    }
-    return false;
+    std::string_view status_line(line);
+    const auto version_end = status_line.find(' ');
+    if(version_end == std::string_view::npos || status_line.size() <= 5)
+      return false;
+    version = status_line.substr(5, version_end - 5);
+    if(version_end + 1 == status_line.size())
+      return false;
+    if(status_line.ends_with('\r'))
+      status_line.remove_suffix(1);
+    status_code = status_line.substr(version_end + 1);
+    return detail::parse_header_fields(stream, header);
   }
 
   LITEHTTPCPP_IMPL std::string Date::to_string(const std::chrono::system_clock::time_point time_point) noexcept {
     static std::string result_cache;
-    static std::chrono::system_clock::time_point last_time_point;
+    static std::time_t last_time;
+    const auto time = std::chrono::system_clock::to_time_t(time_point);
 
     static std::mutex mutex;
     std::lock_guard lock(mutex);
 
-    if(std::chrono::duration_cast<std::chrono::seconds>(time_point - last_time_point).count() == 0 && !result_cache.empty())
+    if(time == last_time && !result_cache.empty())
       return result_cache;
-
-    last_time_point = time_point;
 
     std::string result;
     result.reserve(29);
 
-    auto time = std::chrono::system_clock::to_time_t(time_point);
     tm tm;
 #if defined(_MSC_VER) || defined(__MINGW32__)
     if(gmtime_s(&tm, &time) != 0)
@@ -462,6 +454,7 @@ namespace litehttp {
     result += " GMT";
 
     result_cache = result;
+    last_time = time;
     return result;
   }
 

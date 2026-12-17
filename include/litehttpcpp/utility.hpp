@@ -7,14 +7,10 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
-#include <charconv>
-#include <cstdlib>
-#include <ctime>
-#include <iostream>
-#include <memory>
-#include <mutex>
+#include <iosfwd>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #ifndef LITEHTTPCPP_DEPRECATED
@@ -27,13 +23,15 @@
 #endif
 #endif
 
-#include <string_view>
 namespace litehttp {
   using string_view = std::string_view;
-}
 
-namespace litehttp {
   namespace detail {
+    inline bool is_http_token_char(char c) noexcept {
+      return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+             std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+    }
+
     inline std::string_view trim_http_whitespace(std::string_view value) noexcept {
       const auto first = value.find_first_not_of(" \t");
       if(first == std::string_view::npos)
@@ -42,7 +40,7 @@ namespace litehttp {
     }
 
     // Compare views directly so internal literal comparisons need no temporary strings.
-    inline bool case_insensitive_equal(const std::string_view str1, const std::string_view str2) noexcept {
+    inline bool case_insensitive_equal(std::string_view str1, std::string_view str2) noexcept {
       return str1.size() == str2.size() &&
              std::equal(str1.begin(), str1.end(), str2.begin(), [](char a, char b) {
                return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
@@ -55,8 +53,10 @@ namespace litehttp {
   }
   class CaseInsensitiveEqual {
   public:
-    bool operator()(const std::string &str1, const std::string &str2) const noexcept {
-      return case_insensitive_equal(str1, str2);
+    using is_transparent = void;
+
+    bool operator()(std::string_view str1, std::string_view str2) const noexcept {
+      return detail::case_insensitive_equal(str1, str2);
     }
   };
   // Uses the hash_combine formula documented in Boost 1.36:
@@ -64,7 +64,9 @@ namespace litehttp {
   // Simple-Web-Server cites Karl von Moor's explanation at https://stackoverflow.com/a/2595226.
   class CaseInsensitiveHash {
   public:
-    std::size_t operator()(const std::string &str) const noexcept {
+    using is_transparent = void;
+
+    std::size_t operator()(std::string_view str) const noexcept {
       std::size_t h = 0;
       std::hash<int> hash;
       for(auto c : str)
@@ -75,6 +77,24 @@ namespace litehttp {
 
   using CaseInsensitiveMultimap = std::unordered_multimap<std::string, std::string, CaseInsensitiveHash, CaseInsensitiveEqual>;
 
+  namespace detail {
+    inline bool has_connection_option(const CaseInsensitiveMultimap &header, std::string_view option) {
+      const auto [first, last] = header.equal_range("Connection");
+      for(auto field = first; field != last; ++field) {
+        std::string_view remaining(field->second);
+        while(!remaining.empty()) {
+          const auto comma = remaining.find(',');
+          if(case_insensitive_equal(trim_http_whitespace(remaining.substr(0, comma)), option))
+            return true;
+          if(comma == std::string_view::npos)
+            break;
+          remaining.remove_prefix(comma + 1);
+        }
+      }
+      return false;
+    }
+  }
+
   /// Percent encoding and decoding
   class Percent {
   public:
@@ -82,7 +102,7 @@ namespace litehttp {
     static LITEHTTPCPP_API std::string encode(std::string_view value) noexcept;
 
     /// Decodes valid percent escapes and converts '+' to space. An invalid escape leaves its '%' literal.
-    static LITEHTTPCPP_API std::string decode(const std::string &value) noexcept;
+    static LITEHTTPCPP_API std::string decode(std::string_view value) noexcept;
   };
 
   /// Query string creation and parsing
@@ -92,7 +112,7 @@ namespace litehttp {
     static LITEHTTPCPP_API std::string create(const CaseInsensitiveMultimap &fields) noexcept;
 
     /// Returns query keys with percent-decoded values.
-    static LITEHTTPCPP_API CaseInsensitiveMultimap parse(const std::string &query_string) noexcept;
+    static LITEHTTPCPP_API CaseInsensitiveMultimap parse(std::string_view query_string) noexcept;
   };
 
   class HttpHeader {
@@ -120,13 +140,18 @@ namespace litehttp {
       public:
         /// Parse Set-Cookie or Content-Disposition from given header field value.
         /// Attribute values are percent-decoded.
-        static LITEHTTPCPP_API CaseInsensitiveMultimap parse(const std::string &value);
+        static LITEHTTPCPP_API CaseInsensitiveMultimap parse(std::string_view value);
       };
     };
   };
 
   class RequestMessage {
   public:
+    enum class ParseResult { success, malformed, too_many_headers };
+
+    static LITEHTTPCPP_API ParseResult parse_with_header_limit(std::istream &stream, std::string &method, std::string &path, std::string &query_string,
+                                                              std::string &version, CaseInsensitiveMultimap &header, std::size_t max_header_count) noexcept;
+
     /** Parse request line and header fields from a request stream.
      *
      * @param[in]  stream       Stream to parse.

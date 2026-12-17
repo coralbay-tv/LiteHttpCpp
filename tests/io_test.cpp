@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <chrono>
 #include <future>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -250,10 +252,12 @@ TEST_F(IoTest, RequestTypesAndConnectionReuse) {
     }
 
     {
-      auto r = client.request("POST", "/string", "A string");
+      const char bytes[] = {'a', '\0', 'b', 'x'};
+      const string_view body(bytes, 3);
+      auto r = client.request(string_view("POST-extra", 4), string_view("/string/extra", 7), body);
       EXPECT_EQ(litehttp::status_code(r->status_code), litehttp::StatusCode::success_ok);
-      EXPECT_EQ(r->content.string(), "A string");
-      EXPECT_EQ(r->content.string(), "A string");
+      EXPECT_EQ(r->content.string(), body);
+      EXPECT_EQ(r->content.string(), body);
     }
 
     {

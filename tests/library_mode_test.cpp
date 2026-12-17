@@ -5,7 +5,7 @@
 #include <litehttpcpp/crypto.hpp>
 #endif
 
-using Decoder = std::string (*)(const std::string &) noexcept;
+using Decoder = std::string (*)(std::string_view) noexcept;
 Decoder peer_decoder();
 using StatusLookup = std::string_view (*)(litehttp::StatusCode) noexcept;
 StatusLookup peer_status_lookup();

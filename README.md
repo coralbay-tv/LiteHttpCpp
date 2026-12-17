@@ -108,7 +108,7 @@ CMake registers individual GoogleTest cases with CTest using
 cases can run in parallel.
 
 ```sh
-ctest --test-dir build --output-on-failure --parallel
+ctest --test-dir build --output-on-failure --parallel 4
 ctest --test-dir build -R RouterTest --output-on-failure
 ```
 
@@ -158,9 +158,9 @@ ctest --test-dir build-shared --output-on-failure
 All modes use the same headers, API, and `LiteHttpCpp::LiteHttpCpp` target.
 Compiled modes build the non-template parsing, encoding, status-code, date,
 route pattern validation, Allow header formatting, and cryptographic helpers
-once. Router/socket templates and small inline helpers remain in headers;
-networking templates are not explicitly instantiated in this stage.
-Crypto helpers are compiled only when OpenSSL support is enabled and found.
+once, along with the concrete HTTP and HTTPS client and server methods.
+The generic router and socket templates are defined in the headers.
+Compiled HTTPS and crypto support require OpenSSL support to be enabled and found.
 CMake propagates the compiled/static/shared configuration to consumers. Use a
 consistent mode, Asio backend, compiler ABI, and dependency configuration across
 the library and its consumers; do not mix header-only and compiled definitions
@@ -176,7 +176,10 @@ add_subdirectory(external/LiteHttpCpp)
 target_link_libraries(your_app PRIVATE LiteHttpCpp::LiteHttpCpp)
 ```
 
-The target supplies the include directory, dependency linkage, and C++23 minimum.
+The target supplies the LiteHttpCpp include directory, configured dependency
+linkage, and C++23 minimum. With standalone Asio, applications that use the
+server headers must add Boost's include directory to their own target if Boost
+is outside the compiler's default include paths.
 Public headers live under `include/litehttpcpp/`, with the same include spelling
 in source-tree and installed builds. To install the headers and license:
 
@@ -268,7 +271,6 @@ can restart. To change or release routes, stop the server, join all I/O workers,
 and finish application work using handlers or parameters before calling
 `router.unfreeze()` and then `erase()`, `clear()`, or new registration methods.
 The former regex `resource` map and `Request::path_match` API have been removed.
-The [router design](docs/trie-router-design.md) records the migration and decisions.
 
 ## HTTP behaviour and limits
 
@@ -277,8 +279,12 @@ the server aborts the response, closes the connection, and discards remaining
 buffered output.
 Pending sends report cancellation through their callbacks; a send already completed
 can still have reported success. No replacement 500 response is appended, and
-pipelined requests on that connection are not dispatched. An exception before any
-output still produces a 500.
+pipelined requests on that connection are not dispatched.
+
+A handler exception produces a clean `500 Internal Server Error` when the
+response buffer is empty and no nonempty send has been queued. If the handler
+has buffered bytes without queueing a nonempty send, the server sends those bytes
+and then closes the connection.
 
 The `std::istream` response overload requires a usable stream that supports sizing
 and rewinding to the beginning. Failures in those operations throw
@@ -295,6 +301,17 @@ lengths, including comma-separated lists, are accepted and normalised to one fie
 for handlers. A valid length above
 the configured request buffer limit receives `413 Payload Too Large`. The default
 `max_request_streambuf_size` is 8 MiB.
+
+The server accepts HTTP/1.0 and HTTP/1.1. Unsupported HTTP versions receive
+`505 HTTP Version Not Supported`. Request lines and header fields must use CRLF
+line endings. HTTP/1.1 requests must include one nonempty `Host` field.
+
+`max_header_size` defaults to 32 KiB and includes the request line and header
+delimiters. `max_header_count` defaults to 100 and counts repeated fields
+individually. Exceeding either limit returns `431 Request Header Fields Too Large`
+and closes the connection. `max_connections` defaults to 1024. The server drops
+new TCP connections at capacity, before any TLS handshake. Set it to zero to
+disable the connection cap.
 
 Clients and servers accept a single `chunked` transfer coding case-insensitively.
 The server returns `501 Not Implemented` for unsupported transfer codings and
@@ -330,7 +347,7 @@ client instance. HTTP/2 and HTTP/3 are not implemented.
 
 ### Status-code conversion
 
-`litehttp::status_code(const std::string &)` parses the first three decimal digits
+`litehttp::status_code(std::string_view)` parses the first three decimal digits
 without constructing lookup tables. Short or nonnumeric prefixes return
 `StatusCode::unknown`; valid numeric prefixes also support unnamed/custom codes.
 The remaining reason text is not validated.
@@ -343,8 +360,8 @@ string can explicitly construct `std::string` from the returned view.
 
 ## Documentation
 
-The public headers document the API. If Doxygen is installed, generate local
-reference documentation from the repository root with:
+The public headers document the API. With Doxygen installed and a local copy of
+`docs/Doxyfile`, generate the API reference from the repository root:
 
 ```sh
 doxygen docs/Doxyfile
