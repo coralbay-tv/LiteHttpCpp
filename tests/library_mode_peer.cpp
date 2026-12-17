@@ -1,6 +1,6 @@
 #include <litehttpcpp/router.hpp>
 #include <litehttpcpp/utility.hpp>
-using Decoder = std::string (*)(const std::string &) noexcept;
+using Decoder = std::string (*)(std::string_view) noexcept;
 Decoder peer_decoder() { return &litehttp::Percent::decode; }
 using StatusLookup = std::string_view (*)(litehttp::StatusCode) noexcept;
 StatusLookup peer_status_lookup() { return &litehttp::status_code; }

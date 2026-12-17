@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -76,6 +77,15 @@ namespace {
 
 TEST(HostPortCacheTest, HostWithExplicitPort) {
   check_cache("example.test:8088", "", "example.test", "8088");
+}
+
+TEST(HostPortCacheTest, ClientOwnsHostFromSubstring) {
+  char target[] = {'[', ':', ':', '1', ']', ':', '8', '0', '8', '8', '9'};
+  CacheClient client(std::string_view(target, sizeof(target) - 1));
+  target[3] = '2';
+  ASSERT_NE(client.get_connection(), nullptr);
+  ASSERT_TRUE(client.host_port);
+  EXPECT_EQ(*client.host_port, (HostPort{"::1", "8088"}));
 }
 
 TEST(HostPortCacheTest, HostWithDefaultPort) {

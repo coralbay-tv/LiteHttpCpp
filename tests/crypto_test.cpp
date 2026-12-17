@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include <litehttpcpp/crypto.hpp>
+#include <sstream>
+#include <string_view>
 #include <vector>
 
 using namespace std;
@@ -38,6 +40,26 @@ TEST(CryptoTest, Base64) {
     EXPECT_EQ(Crypto::Base64::encode(input), expected);
     EXPECT_EQ(Crypto::Base64::decode(expected), input);
   }
+}
+
+TEST(CryptoTest, ReadsOnlyBytesInStringViews) {
+  const char bytes[] = {'a', '\0', 'b', 'x'};
+  const string_view input(bytes, 3);
+  const char encoded[] = {'Y', 'Q', 'B', 'i', 'Z', 'A', '=', '='};
+  EXPECT_EQ(Crypto::Base64::encode(input), "YQBi");
+  EXPECT_EQ(Crypto::Base64::decode(string_view(encoded, 4)), string(input));
+  EXPECT_EQ(Crypto::to_hex_string(input), "610062");
+  EXPECT_EQ(Crypto::to_hex_string(Crypto::sha256(input)),
+            "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138");
+
+  const char salt[] = {'s', '\0', 't', 'y'};
+  EXPECT_EQ(Crypto::to_hex_string(Crypto::pbkdf2(input, string_view(salt, 3), 2, 16)),
+            "9f2db4a5b5d508b57b8c34f611877b5c");
+  EXPECT_TRUE(Crypto::Base64::encode(string_view{}).empty());
+  EXPECT_TRUE(Crypto::Base64::decode(string_view{}).empty());
+  EXPECT_EQ(Crypto::sha256(string_view{}), Crypto::sha256(""));
+  EXPECT_EQ(Crypto::to_hex_string(Crypto::pbkdf2(string_view{}, string_view{}, 2, 16)),
+            "620c000a06fed9c10bca11516b3ac022");
 }
 
 TEST(CryptoTest, Md5) {

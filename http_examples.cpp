@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <sstream>
 #include <vector>
 #ifdef HAVE_OPENSSL
 #include <litehttpcpp/crypto.hpp>

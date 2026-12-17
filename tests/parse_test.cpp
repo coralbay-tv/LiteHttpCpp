@@ -2,11 +2,13 @@
 #include <litehttpcpp/client_http.hpp>
 #include <litehttpcpp/server_http.hpp>
 #include <chrono>
+#include <cstddef>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 
 using namespace litehttp;
@@ -113,6 +115,24 @@ TEST(ParseTest, PercentDecodingPreservesMalformedEscapes) {
   EXPECT_EQ(QueryString::parse("q=%GG+%2B"), (CaseInsensitiveMultimap{{"q", "%GG +"}}));
 }
 
+TEST(ParseTest, ParsesBoundedStringViews) {
+  const std::string_view encoded = "%00%2B";
+  EXPECT_EQ(Percent::decode(encoded.substr(0, 3)), std::string(1, '\0'));
+  EXPECT_EQ(Percent::decode(encoded.substr(3, 2)), "%2");
+  EXPECT_TRUE(Percent::decode(std::string_view{}).empty());
+
+  std::string query = "flag&&=ignored&name=a=b&name=%00suffix";
+  const auto fields = QueryString::parse(std::string_view(query).substr(0, query.size() - 6));
+  query.assign(query.size(), 'x');
+  EXPECT_EQ(fields, (CaseInsensitiveMultimap{{"flag", ""}, {"name", "a=b"}, {"name", std::string(1, '\0')}}));
+
+  using Attributes = HttpHeader::FieldValue::SemicolonSeparatedAttributes;
+  const std::string_view attributes = "filename=hello%20world; ignored=value";
+  EXPECT_EQ(Attributes::parse(attributes.substr(0, attributes.find(';'))),
+            (CaseInsensitiveMultimap{{"filename", "hello world"}}));
+  EXPECT_TRUE(CaseInsensitiveEqual{}(std::string_view("cLoSe,suffix", 5), "close"));
+}
+
 TEST(ParseTest, QueryString) {
   const CaseInsensitiveMultimap fields = {{"test1", "æøå"}, {"test2", "!#$&'()*+,/:;=?@[]"}};
   const auto query_string1 = "test1=%C3%A6%C3%B8%C3%A5&test2=%21%23%24%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D";
@@ -139,12 +159,25 @@ TEST(ParseTest, QueryString) {
   }
 }
 
+TEST(ParseTest, EmptyRequestContentReadsAsEofWithoutBodyBuffer) {
+  Server<HTTP>::Request request(max_streambuf_size, nullptr);
+  auto &content = request.content;
+  EXPECT_TRUE(content.good());
+  ASSERT_NE(content.rdbuf(), nullptr);
+  EXPECT_EQ(content.size(), 0u);
+  EXPECT_TRUE(content.string().empty());
+  EXPECT_EQ(content.peek(), std::char_traits<char>::eof());
+  EXPECT_TRUE(content.eof());
+  EXPECT_FALSE(content.bad());
+  EXPECT_FALSE(content.streambuf.has_value());
+}
+
 TEST(ParseTest, RequestMessage) {
   io_context io;
   Server<HTTP> server;
   Server<HTTP>::Session session(max_streambuf_size, server.create_connection(io));
   auto &request = *session.request;
-  std::ostream stream(&request.content.streambuf);
+  std::ostream stream(&request.content.body_buffer());
   stream << "GET /test/ HTTP/1.1\r\n";
   stream << "TestHeader: test\r\n";
   stream << "TestHeader2:test2\r\n";
@@ -171,8 +204,9 @@ TEST(ParseTest, RequestHttpVersion) {
       std::istringstream stream(std::string("GET / HTTP/") + wire_version + ending + "Host: localhost" + ending + ending);
       std::string method, path, query, version;
       CaseInsensitiveMultimap header;
-      EXPECT_EQ(RequestMessage::parse(stream, method, path, query, version, header), valid);
-      if(valid) {
+      const bool expected = valid && std::string_view(ending) == "\r\n";
+      EXPECT_EQ(RequestMessage::parse(stream, method, path, query, version, header), expected);
+      if(expected) {
         EXPECT_EQ(version, wire_version);
         EXPECT_EQ(header.count("Host"), 1u);
       }
@@ -239,7 +273,9 @@ TEST(ParseTest, ResponseHeaders) {
     std::string version, code;
     CaseInsensitiveMultimap actual;
     ASSERT_TRUE(ResponseMessage::parse(stream, version, code, actual));
-    auto expected = headers;
+    CaseInsensitiveMultimap expected;
+    for(const auto &[name, value] : headers)
+      expected.emplace(name, detail::trim_http_whitespace(value));
     if(status == StatusCode::success_no_content) {
       expected.erase("Content-Length");
       expected.erase("Transfer-Encoding");
@@ -255,6 +291,7 @@ TEST(ParseTest, ResponseHeaders) {
   check({{"Transfer-Encoding", "\tCHUNKED \t"}}, false);
   check({{"Transfer-Encoding", "gzip"}}, true);
   check({{"CONTENT-Type", "TEXT/EVENT-STREAM"}}, false);
+  check({{"Content-Type", "\ttext/event-stream \t; charset=utf-8"}}, false);
   check({{"Content-Type", "text/plain"}}, true);
   // A matching value must survive a later duplicate.
   check({{"Transfer-Encoding", "chunked"}, {"Transfer-Encoding", "gzip"}}, false);
@@ -277,12 +314,12 @@ TEST(ParseTest, ClientResponseHeader) {
   std::ostream stream(&response.streambuf);
   stream << "HTTP/1.1 200 OK\r\n";
   stream << "TestHeader: test\r\n";
-  stream << "TestHeader2:  test2\r\n";
+  stream << "TestHeader2: \t test2 \t\r\n";
   stream << "TestHeader3:test3a\r\n";
   stream << "TestHeader3:test3b\r\n";
   stream << "TestHeader4:\r\n";
   stream << "TestHeader5: \r\n";
-  stream << "TestHeader6:  \r\n";
+  stream << "TestHeader6: \t \r\n";
   stream << "\r\n";
 
   ASSERT_TRUE(ResponseMessage::parse(response.content, response.http_version, response.status_code, response.header));
@@ -317,6 +354,70 @@ TEST(ParseTest, ClientHostPortParsing) {
   }
 }
 
+TEST(ParseTest, ClientRequestHeaderWithIPv6Host) {
+  struct RequestClient : Client<HTTP> {
+    using Client<HTTP>::Client;
+    using Client<HTTP>::create_request_header;
+  };
+  const auto serialize = [](const RequestClient &client) {
+    const auto request = client.create_request_header("GET", "/", {});
+    const auto bytes = request->data();
+    return std::string(asio::buffers_begin(bytes), asio::buffers_end(bytes));
+  };
+
+  const RequestClient default_port("[::1]");
+  EXPECT_EQ(serialize(default_port), "GET / HTTP/1.1\r\nHost: [::1]\r\n");
+
+  RequestClient custom_port("[::1]:8080");
+  EXPECT_EQ(serialize(custom_port), "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n");
+  custom_port.config.proxy_server = "proxy.test:3128";
+  EXPECT_EQ(serialize(custom_port), "GET http://[::1]:8080/ HTTP/1.1\r\nHost: [::1]:8080\r\n");
+}
+
+TEST(ParseTest, HeaderEndMatchAcrossReads) {
+  using Iterator = asio::buffers_iterator<const_buffer>;
+  constexpr std::string_view header = "X-Test: value";
+  for(std::string_view delimiter : {"\r\n\r\n", "\n\n"}) {
+    SCOPED_TRACE(::testing::PrintToString(delimiter));
+    const auto input = std::string(header) + std::string(delimiter) + "body";
+    const const_buffer buffer(input.data(), input.size());
+    const auto begin = Iterator::begin(buffer);
+    const auto end = Iterator::end(buffer);
+    const auto delimiter_begin = begin + static_cast<std::ptrdiff_t>(header.size());
+    const auto delimiter_end = delimiter_begin + static_cast<std::ptrdiff_t>(delimiter.size());
+
+    for(auto split = delimiter_begin; split <= delimiter_end; ++split) {
+      SCOPED_TRACE(split - delimiter_begin);
+      HeaderEndMatch match;
+      const auto [resume, complete] = match(begin, split);
+      ASSERT_EQ(resume, split);
+      EXPECT_EQ(complete, split == delimiter_end);
+      if(!complete) {
+        const auto [body, found] = match(resume, end);
+        EXPECT_TRUE(found);
+        EXPECT_EQ(body, delimiter_end);
+      }
+    }
+  }
+}
+
+TEST(ParseTest, HeaderEndMatchResetsOnOrdinaryText) {
+  using Iterator = asio::buffers_iterator<const_buffer>;
+  constexpr std::string_view partial = "X-First: one\r\n\r";
+  constexpr std::string_view rest = "X-Second: two\r\n\r\n";
+  const auto input = std::string(partial) + std::string(rest) + "body";
+  const const_buffer buffer(input.data(), input.size());
+  const auto begin = Iterator::begin(buffer);
+  const auto split = begin + static_cast<std::ptrdiff_t>(partial.size());
+  HeaderEndMatch match;
+  const auto [resume, complete] = match(begin, split);
+  ASSERT_FALSE(complete);
+  ASSERT_EQ(resume, split);
+  const auto [body, found] = match(resume, Iterator::end(buffer));
+  EXPECT_TRUE(found);
+  EXPECT_EQ(body - begin, static_cast<std::ptrdiff_t>(partial.size() + rest.size()));
+}
+
 TEST(ParseTest, SemicolonSeparatedAttributes) {
   const auto check = [](std::initializer_list<const char *> inputs, const CaseInsensitiveMultimap &expected) {
     for(const auto input : inputs) {
@@ -345,5 +446,9 @@ TEST(ParseTest, SemicolonSeparatedAttributes) {
 }
 
 TEST(ParseTest, HttpDate) {
-  EXPECT_EQ(Date::to_string(std::chrono::system_clock::now()).size(), 29u);
+  using namespace std::chrono;
+  constexpr auto year_boundary = sys_days{2025y / January / 1};
+  EXPECT_EQ(Date::to_string(year_boundary - 100ms), "Tue, 31 Dec 2024 23:59:59 GMT");
+  EXPECT_EQ(Date::to_string(year_boundary + 100ms), "Wed, 01 Jan 2025 00:00:00 GMT");
+  EXPECT_EQ(Date::to_string(year_boundary + 900ms), "Wed, 01 Jan 2025 00:00:00 GMT");
 }

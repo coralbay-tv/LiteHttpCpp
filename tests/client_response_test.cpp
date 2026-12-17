@@ -4,6 +4,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace litehttp;
@@ -98,8 +99,13 @@ void run_case(const ResponseCase &test, bool stream_request) {
     if(ec)
       return;
     asio::async_read_until(first_socket, first_request, "\r\n\r\n", [&](const error_code &ec, std::size_t) {
-      if(!ec)
+      if(!ec) {
+        std::istream request(&first_request);
+        std::string request_line;
+        std::getline(request, request_line);
+        EXPECT_EQ(request_line, test.method + " /first HTTP/1.1\r");
         send_fragment(0);
+      }
     });
   });
 
@@ -150,10 +156,17 @@ void run_case(const ResponseCase &test, bool stream_request) {
   std::stringstream request_content;
   const CaseInsensitiveMultimap headers = test.status == "101 Switching Protocols" ?
                                              CaseInsensitiveMultimap{{"Connection", "Upgrade"}, {"Upgrade", "example"}} : CaseInsensitiveMultimap{};
-  if(stream_request)
-    client.request(test.method, "/first", request_content, headers, std::move(on_response));
-  else
-    client.request(test.method, "/first", "", headers, std::move(on_response));
+  {
+    std::string method_buffer = test.method + "suffix";
+    const std::string_view method(method_buffer.data(), test.method.size());
+    const std::string_view path("/first/suffix", 6);
+    if(stream_request)
+      client.request(method, path, request_content, headers, std::move(on_response));
+    else
+      client.request(method, path, std::string_view{}, headers, std::move(on_response));
+    // Response framing still needs to recognize HEAD after request() returns.
+    method_buffer.replace(0, test.method.size(), test.method.size(), 'X');
+  }
   try {
     context->run();
   }
