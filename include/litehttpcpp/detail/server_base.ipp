@@ -128,13 +128,26 @@ namespace litehttp {
       return;
     }
 
+    const auto &entry = send_queue.front();
+    const bool has_bytes = entry.buffer->size() != 0;
+    const bool ends_handler_phase = has_bytes || entry.final;
+    auto &connection = *session->connection;
+    const bool can_send = ends_handler_phase ? connection.start_send_timeout(has_bytes ? timeout_content : 0)
+                                             : !connection.handler_timed_out();
+    if(!can_send) {
+      handle_error_on_strand(error::operation_aborted);
+      return;
+    }
+
     send_in_progress = true;
-    auto buffer = send_queue.front().first->data();
+    auto buffer = entry.buffer->data();
     auto self = this->shared_from_this();
 
     asio::async_write(*session->connection->socket, buffer,
                       bind_executor(session->connection->write_strand,
-                                    [self](const error_code &ec, std::size_t /*bytes_transferred*/) {
+                                    [self, has_bytes](const error_code &ec, std::size_t /*bytes_transferred*/) {
+                                      if(has_bytes)
+                                        self->session->connection->cancel_timeout();
                                       auto lock = self->session->connection->handler_runner->continue_lock();
                                       if(!lock) {
                                         // Server is shutting down. Drop pending sends. This also breaks the
@@ -145,10 +158,11 @@ namespace litehttp {
                                       }
 
                                       // We're on write_strand, no mutex needed!
-                                      if(const bool is_aborted = self->aborted.load(std::memory_order_relaxed);
+                                      if(const bool is_aborted = self->aborted.load(std::memory_order_relaxed) ||
+                                                                (!has_bytes && self->session->connection->handler_timed_out());
                                          !ec && !is_aborted) {
                                         // 1. Take ownership of the callback
-                                        auto callback = std::move(self->send_queue.front().second);
+                                        auto callback = std::move(self->send_queue.front().callback);
 
                                         // 2. Remove the item we just finished sending
                                         self->send_queue.pop_front();
@@ -172,9 +186,9 @@ namespace litehttp {
   template <class socket_type>
   void ServerBase<socket_type>::Response::handle_error_on_strand(const error_code &ec) {
     // Call all remaining callbacks with error
-    for(auto &pair : send_queue) {
-      if(pair.second) {
-        pair.second(ec);
+    for(auto &entry : send_queue) {
+      if(entry.callback) {
+        entry.callback(ec);
       }
     }
     send_queue.clear();
@@ -214,22 +228,24 @@ namespace litehttp {
     // The last handler-owned response pointer has been released. Detach the
     // stream without changing its exception state, then queue its final bytes.
     set_rdbuf(nullptr);
-    queue_send(std::move(streambuf), std::move(callback));
+    queue_send(std::move(streambuf), std::move(callback), true);
   }
 
   template <class socket_type>
-  void ServerBase<socket_type>::Response::queue_send(std::shared_ptr<asio::streambuf> buffer, std::function<void(const error_code &)> callback) noexcept {
+  void ServerBase<socket_type>::Response::queue_send(std::shared_ptr<asio::streambuf> buffer, std::function<void(const error_code &)> callback, bool final) noexcept {
     auto self = this->shared_from_this();
 
     // ALL access to send_queue happens on write_strand - no mutex needed!
-    post(session->connection->write_strand, [self, buffer = std::move(buffer), callback = std::move(callback)]() mutable {
+    post(session->connection->write_strand, [self, buffer = std::move(buffer), callback = std::move(callback), final]() mutable {
+      auto lock = self->session->connection->handler_runner->continue_lock();
+      if(!lock)
+        return;
       if(!buffer || self->aborted.load(std::memory_order_relaxed)) {
-        auto lock = self->session->connection->handler_runner->continue_lock();
-        if(lock && callback)
+        if(callback)
           callback(error::operation_aborted);
         return;
       }
-      self->send_queue.emplace_back(std::move(buffer), std::move(callback));
+      self->send_queue.emplace_back(std::move(buffer), std::move(callback), final);
 
       if(!self->send_in_progress)
         self->send_next_on_strand();
@@ -363,6 +379,25 @@ namespace litehttp {
   template <class socket_type>
   void ServerBase<socket_type>::Connection::set_timeout(long seconds) noexcept {
     timeout.set(*this, seconds);
+  }
+
+  template <class socket_type>
+  bool ServerBase<socket_type>::Connection::start_send_timeout(long seconds) noexcept {
+    return timeout.set(*this, seconds);
+  }
+
+  template <class socket_type>
+  void ServerBase<socket_type>::Connection::set_handler_timeout(long seconds) noexcept {
+    timeout.set(*this, seconds, +[](Connection &connection) noexcept {
+      // The timer mutex has been released. stop() takes the registry mutex first.
+      if(auto registry = connection.registry.lock())
+        registry->remove(&connection);
+    });
+  }
+
+  template <class socket_type>
+  bool ServerBase<socket_type>::Connection::handler_timed_out() noexcept {
+    return timeout.is_terminal();
   }
 
   template <class socket_type>
@@ -543,6 +578,7 @@ namespace litehttp {
       connections->remove(connection);
       delete connection;
     });
+    connection->registry = connections;
     {
       std::scoped_lock lock(connections->mutex);
       connections->sockets.emplace(connection.get(), false);
@@ -569,6 +605,7 @@ namespace litehttp {
 
   template <class socket_type>
   void ServerBase<socket_type>::reject_request(const std::shared_ptr<Session> &session, StatusCode status, decltype(errc::protocol_error) error) {
+    session->connection->cancel_timeout();
     auto response = std::make_shared<Response>(typename Response::PassKey(), session, config.timeout_content);
     response->write(status, {{"Connection", "close"}});
     response->send([connection = session->connection](const error_code &) {
@@ -579,6 +616,28 @@ namespace litehttp {
   }
 
   template <class socket_type>
+  template <typename StartRead>
+  void ServerBase<socket_type>::read_body(const std::shared_ptr<Session> &session, bool expect_continue, StartRead start_read) {
+    if(!expect_continue) {
+      session->connection->set_timeout(config.timeout_content);
+      start_read();
+      return;
+    }
+
+    auto response = std::make_shared<Response>(typename Response::PassKey(), session, config.timeout_content);
+    *response << "HTTP/1.1 100 Continue\r\n\r\n";
+    response->send([this, session, start_read = std::move(start_read)](const error_code &ec) {
+      if(ec) {
+        if(on_error)
+          on_error(session->request, ec);
+        return;
+      }
+      session->connection->set_timeout(config.timeout_content);
+      start_read();
+    });
+  }
+
+  template <class socket_type>
   void ServerBase<socket_type>::read(const std::shared_ptr<Session> &session) {
     session->connection->set_timeout(config.timeout_request);
     asio::async_read_until(*session->connection->socket, detail::RequestHeaderBuffer(*session->request->streambuf, config.max_header_size),
@@ -586,6 +645,7 @@ namespace litehttp {
       auto lock = session->connection->handler_runner->continue_lock();
       if(!lock)
         return;
+      session->connection->cancel_timeout();
       session->request->header_read_time = std::chrono::system_clock::now();
 
       if(ec == error::not_found || (!ec && bytes_transferred > config.max_header_size)) {
@@ -593,7 +653,6 @@ namespace litehttp {
         return;
       }
       if(!ec) {
-        session->connection->set_timeout(this->config.timeout_content);
         // request->streambuf->size() is not necessarily the same as bytes_transferred, from Boost-docs:
         // "After a successful async_read_until operation, the streambuf may contain additional data beyond the delimiter"
         // The chosen solution is to extract lines from the stream directly when parsing the header. What is left of the
@@ -624,6 +683,18 @@ namespace litehttp {
           return;
         }
 
+        bool expect_continue = false;
+        if(request.http_version == "1.1") {
+          const auto [first, last] = request.header.equal_range("Expect");
+          for(auto it = first; it != last; ++it) {
+            if(!detail::case_insensitive_equal(it->second, "100-continue")) {
+              reject_request(session, StatusCode::client_error_expectation_failed, errc::protocol_error);
+              return;
+            }
+            expect_continue = true;
+          }
+        }
+
         const auto transfer_encoding = HttpHeader::parse_transfer_encoding(session->request->header);
         const auto header_it = session->request->header.find("Content-Length");
         if(header_it != session->request->header.end()) {
@@ -652,17 +723,17 @@ namespace litehttp {
                              std::min(content_length, num_additional_bytes));
 
           if(content_length > num_additional_bytes) {
-            asio::async_read(*session->connection->socket, target, asio::transfer_exactly(content_length - num_additional_bytes), [this, session](const error_code &ec, std::size_t /*bytes_transferred*/) {
-              auto lock = session->connection->handler_runner->continue_lock();
-              if(!lock)
-                return;
-
-              if(!ec) {
-                this->find_resource(session);
-              }
-              else if(this->on_error) {
-                this->on_error(session->request, ec);
-              }
+            read_body(session, expect_continue, [this, session, remaining = content_length - num_additional_bytes] {
+              asio::async_read(*session->connection->socket, session->request->content.body_buffer(), asio::transfer_exactly(remaining),
+                               [this, session](const error_code &ec, std::size_t) {
+                auto lock = session->connection->handler_runner->continue_lock();
+                if(!lock)
+                  return;
+                if(!ec)
+                  find_resource(session);
+                else if(on_error)
+                  on_error(session->request, ec);
+              });
             });
           }
           else {
@@ -677,7 +748,9 @@ namespace litehttp {
           // Move leftover bytes
           detail::move_all_bytes(source, *chunk_size_streambuf);
 
-          this->read_chunked_transfer_encoded(session, chunk_size_streambuf);
+          read_body(session, expect_continue, [this, session, chunk_size_streambuf] {
+            read_chunked_transfer_encoded(session, chunk_size_streambuf);
+          });
         }
         else if(transfer_encoding == HttpHeader::TransferEncoding::None)
           this->find_resource(session);
@@ -805,11 +878,11 @@ namespace litehttp {
 
   template <class socket_type>
   void ServerBase<socket_type>::find_resource(const std::shared_ptr<Session> &session) {
+    session->connection->cancel_timeout();
     const auto &request = *session->request;
     if(on_upgrade && request.http_version == "1.1" && request.header.contains("Upgrade") &&
        detail::has_connection_option(request.header, "upgrade")) {
       connections->remove(session->connection.get());
-      session->connection->cancel_timeout();
       on_upgrade(session->connection->socket, session->request);
       return;
     }
@@ -873,7 +946,6 @@ namespace litehttp {
       ~SendOnScopeExit() {
         if(response && !response->aborted.load(std::memory_order_relaxed)) {
           auto cb = [server = this->server, response = this->response](const error_code &ec) {
-            response->session->connection->cancel_timeout();
             if(!ec) {
               const auto &request = *response->session->request;
               if(response->close_connection_after_response || response->response_requests_close ||
@@ -905,6 +977,7 @@ namespace litehttp {
                                              const handler_type &resource_function) {
     auto response = make_response(session);
 
+    session->connection->set_handler_timeout(config.timeout_handler);
     try {
       resource_function(response, session->request);
     }

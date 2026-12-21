@@ -127,6 +127,7 @@ namespace litehttp {
       std::mutex mutex;
       std::optional<asio::steady_timer> timer;
       std::size_t generation = 0;
+      bool terminal = false;
 
       void cancel_locked() noexcept {
         ++generation;
@@ -148,12 +149,15 @@ namespace litehttp {
 
     public:
       template <typename Connection>
-      void set(Connection &connection, long seconds) noexcept {
+      bool set(Connection &connection, long seconds,
+               void (*on_terminal_expiry)(Connection &) noexcept = nullptr) noexcept {
         std::scoped_lock lock(mutex);
+        if(terminal)
+          return false;
         ++generation;
         if(seconds == 0) {
           timer.reset();
-          return;
+          return true;
         }
         if(!timer)
           timer.emplace(get_executor(connection.socket->lowest_layer()));
@@ -163,16 +167,28 @@ namespace litehttp {
 #else
         timer->expires_from_now(delay);
 #endif
-        timer->async_wait([this, weak = connection.weak_from_this(), generation = generation](const error_code &ec) {
+        timer->async_wait([this, weak = connection.weak_from_this(), generation = generation, on_terminal_expiry](const error_code &ec) {
           if(ec)
             return;
           if(auto connection = weak.lock()) {
-            std::scoped_lock lock(mutex);
-            // A successful completion may already have been queued when the timer was changed.
-            if(this->generation == generation)
+            {
+              std::scoped_lock lock(mutex);
+              // A successful completion may already have been queued when the timer was changed.
+              if(this->generation != generation)
+                return;
+              terminal = on_terminal_expiry != nullptr;
               close_socket(connection->socket->lowest_layer());
+            }
+            if(on_terminal_expiry)
+              on_terminal_expiry(*connection);
           }
         });
+        return true;
+      }
+
+      bool is_terminal() noexcept {
+        std::scoped_lock lock(mutex);
+        return terminal;
       }
 
       void cancel() noexcept {

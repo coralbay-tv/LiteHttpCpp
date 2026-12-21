@@ -25,6 +25,7 @@ namespace litehttp {
   protected:
     class Connection;
     class Session;
+    struct Connections;
 
   public:
     /// Response class where the content of the response is sent to client when the object is about to be destroyed.
@@ -41,7 +42,12 @@ namespace litehttp {
       std::shared_ptr<Session> session;
       long timeout_content;
 
-      std::list<std::pair<std::shared_ptr<asio::streambuf>, std::function<void(const error_code &)>>> send_queue;
+      struct PendingSend {
+        std::shared_ptr<asio::streambuf> buffer;
+        std::function<void(const error_code &)> callback;
+        bool final;
+      };
+      std::list<PendingSend> send_queue;
 
       bool send_in_progress{false};
       // Caller-owned state, like streambuf. Only the abort flag is shared with
@@ -59,7 +65,7 @@ namespace litehttp {
 
       void send_final(std::function<void(const error_code &)> callback) noexcept;
 
-      void queue_send(std::shared_ptr<asio::streambuf> buffer, std::function<void(const error_code &)> callback) noexcept;
+      void queue_send(std::shared_ptr<asio::streambuf> buffer, std::function<void(const error_code &)> callback, bool final = false) noexcept;
 
       // Must only be called on write_strand
       void send_next_on_strand();
@@ -189,9 +195,17 @@ namespace litehttp {
 
       void set_timeout(long seconds) noexcept;
 
+      bool start_send_timeout(long seconds) noexcept;
+
+      void set_handler_timeout(long seconds) noexcept;
+
+      bool handler_timed_out() noexcept;
+
       void cancel_timeout() noexcept;
 
     private:
+      friend class ServerBase<socket_type>;
+      std::weak_ptr<Connections> registry;
       detail::ConnectionTimeout timeout;
     };
 
@@ -216,10 +230,15 @@ namespace litehttp {
       /// If io_service is not set, number of threads that the server will use when start() is called.
       /// Defaults to 1 thread.
       std::size_t thread_pool_size = 1;
-      /// Timeout on request completion. Defaults to 5 seconds.
+      /// Timeout in seconds for request headers and, separately, the TLS handshake.
+      /// Defaults to 5 seconds. Zero disables this timeout.
       long timeout_request = 5;
-      /// Timeout on request/response content completion. Defaults to 300 seconds.
+      /// Timeout in seconds for reading a request body or completing each nonempty response send.
+      /// Defaults to 300 seconds. Zero disables this timeout.
       long timeout_content = 300;
+      /// Seconds from handler dispatch until the first nonempty or final send starts.
+      /// Defaults to 300 seconds. Zero disables this timeout.
+      long timeout_handler = 300;
       /// Maximum request body and chunked trailer size. Defaults to 8 MiB.
       std::size_t max_request_streambuf_size = 8 * 1024 * 1024; // 8 MiB; raise if you accept bigger bodies
       /// Maximum bytes in the request line and header section, including CRLF delimiters.
@@ -309,6 +328,9 @@ namespace litehttp {
     void reject_request(const std::shared_ptr<Session> &session, StatusCode status, decltype(errc::protocol_error) error);
 
     void read(const std::shared_ptr<Session> &session);
+
+    template <typename StartRead>
+    void read_body(const std::shared_ptr<Session> &session, bool expect_continue, StartRead start_read);
 
     void read_chunked_trailers(const std::shared_ptr<Session> &session, const std::shared_ptr<asio::streambuf> &trailers, std::size_t consumed = 0);
 
