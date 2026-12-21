@@ -274,6 +274,24 @@ The former regex `resource` map and `Request::path_match` API have been removed.
 
 ## HTTP behaviour and limits
 
+The server uses separate timeouts for these phases. Set a timeout to zero to disable it.
+
+| Setting | Phase | Default |
+|---|---|---|
+| `timeout_request` | Reading the request line and headers, including the wait for the next keep-alive request. HTTPS uses a separate deadline of the same duration for the TLS handshake. | 5 seconds |
+| `timeout_content` | Reading a request body or completing an individual nonempty response send. | 300 seconds |
+| `timeout_handler` | Waiting from handler dispatch until the first nonempty send or the final send starts. | 300 seconds |
+
+Handler expiry shuts down the connection and releases its connection slot even
+if the application retains the response. Timeout callbacks run on the I/O context.
+A synchronous handler can delay them when all I/O workers are occupied. If you
+previously customised `timeout_content`, set `timeout_handler` explicitly to
+preserve that pre-send wait.
+
+Each nonempty send gets a fresh deadline. SSE streams can stay idle between
+events. Periodic comments such as `: keepalive\n\n` give the server regular
+opportunities to detect a dead peer.
+
 If a route handler throws after queueing nonempty response bytes with `send()`,
 the server aborts the response, closes the connection, and discards remaining
 buffered output.
@@ -317,6 +335,13 @@ Clients and servers accept a single `chunked` transfer coding case-insensitively
 The server returns `501 Not Implemented` for unsupported transfer codings and
 `400 Bad Request` for malformed transfer codings. It closes the connection after
 either response.
+
+For HTTP/1.1 requests with `Expect: 100-continue` and framing that indicates a
+body will follow, the server can send `100 Continue` before reading the body.
+Header-based rejections can return a final response immediately. An error found
+while reading a chunked body can produce a final 4xx after the interim response.
+The fixed-length path skips `100 Continue` when the length is zero or the entire
+body is already buffered.
 
 For responses with bodies, malformed or conflicting lengths, malformed or
 unsupported transfer codings, and combinations of `Content-Length` with

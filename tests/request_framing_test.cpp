@@ -100,6 +100,78 @@ namespace {
   };
 }
 
+TEST_F(RequestFramingTest, SendsContinueBeforeReadingFixedAndChunkedBodies) {
+  const std::pair<std::string, std::string> bodies[] = {
+      {"Content-Length: 4\r\n", "test"},
+      {"Transfer-Encoding: chunked\r\n", "4\r\ntest\r\n0\r\n\r\n"},
+  };
+  for(const auto &[framing, body] : bodies) {
+    SCOPED_TRACE(framing);
+    io_context context;
+    HTTP socket(context);
+    socket.connect({asio::ip::address_v4::loopback(), port});
+    asio::write(socket, asio::buffer(prefix + "Expect: \t100-CoNtInUe \r\n" + framing + "\r\n"));
+
+    asio::streambuf buffer;
+    bool timed_out = false;
+    asio::steady_timer deadline(context, std::chrono::seconds(2));
+    deadline.async_wait([&](const error_code &ec) {
+      if(!ec) {
+        timed_out = true;
+        error_code ignored;
+        socket.close(ignored);
+      }
+    });
+    const std::string upload = body + next;
+    asio::async_read_until(socket, buffer, "\r\n\r\n", [&](const error_code &ec, std::size_t bytes) {
+      if(ec) {
+        ADD_FAILURE() << ec.message();
+        deadline.cancel();
+        return;
+      }
+      const auto begin = asio::buffers_begin(buffer.data());
+      EXPECT_EQ(std::string(begin, begin + static_cast<std::ptrdiff_t>(bytes)), "HTTP/1.1 100 Continue\r\n\r\n");
+      buffer.consume(bytes);
+      asio::async_write(socket, asio::buffer(upload), [&](const error_code &ec, std::size_t) {
+        if(ec) {
+          ADD_FAILURE() << ec.message();
+          deadline.cancel();
+          return;
+        }
+        asio::async_read(socket, buffer, [&](const error_code &ec, std::size_t) {
+          EXPECT_EQ(ec, error::eof);
+          deadline.cancel();
+        });
+      });
+    });
+    context.run();
+    EXPECT_FALSE(timed_out);
+    EXPECT_EQ(std::string(asio::buffers_begin(buffer.data()), asio::buffers_end(buffer.data())),
+              "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest"
+              "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
+  }
+  EXPECT_EQ(dispatched.load(), 4u);
+}
+
+TEST_F(RequestFramingTest, SendsFinalResponseWithoutContinueWhenBodyIsRejected) {
+  const auto oversized = exchange_request(port, prefix + "Expect: 100-continue\r\nContent-Length: 1025\r\n\r\n");
+  EXPECT_FALSE(oversized.timed_out);
+  EXPECT_EQ(oversized.response.find("HTTP/1.1 413 "), 0u);
+
+  const auto unsupported = exchange_request(port, prefix + "Expect: other\r\nContent-Length: 4\r\n\r\n");
+  EXPECT_FALSE(unsupported.timed_out);
+  EXPECT_EQ(unsupported.response.find("HTTP/1.1 417 "), 0u);
+  EXPECT_EQ(dispatched.load(), 0u);
+}
+
+TEST_F(RequestFramingTest, SkipsContinueForEmptyBody) {
+  const auto result = exchange_request(port, prefix + "Expect: 100-continue\r\nContent-Length: 0\r\n\r\n" + next);
+  EXPECT_FALSE(result.timed_out);
+  EXPECT_EQ(result.response, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
+  EXPECT_EQ(dispatched.load(), 2u);
+}
+
 TEST_F(RequestFramingTest, MissingHttpVersionClosesConnection) {
   for(const auto ending : {"\n", "\r\n"}) {
     SCOPED_TRACE(::testing::PrintToString(ending));

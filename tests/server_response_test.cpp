@@ -52,6 +52,151 @@ namespace {
     return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: " + (close ? "close" : "keep-alive") + "\r\n\r\n";
   }
 
+  error_code read_bytes(io_context &context, HTTP &socket, const asio::mutable_buffer &buffer) {
+    asio::steady_timer deadline(context, std::chrono::seconds(3));
+    deadline.async_wait([&](const error_code &ec) {
+      if(!ec) {
+        ADD_FAILURE() << "Timed out waiting for the server";
+        error_code ignored;
+        socket.close(ignored);
+      }
+    });
+    error_code result;
+    asio::async_read(socket, buffer, [&](const error_code &ec, std::size_t) {
+      result = ec;
+      deadline.cancel();
+    });
+    restart(context);
+    context.run();
+    return result;
+  }
+
+  TEST(ServerResponseTest, HandlerExpiryReleasesSlotBeforeLateResponseRelease) {
+    using Response = Server<HTTP>::Response;
+    std::promise<std::shared_ptr<Response>> retained;
+    auto response_future = retained.get_future();
+    std::promise<error_code> late_send;
+    auto late_result = late_send.get_future();
+    test::LoopbackServer fixture;
+    fixture.server.config.timeout_handler = 1;
+    fixture.server.config.max_connections = 1;
+    fixture.server.on_error = [&](auto request, const error_code &ec) {
+      if(request->path == "/hang")
+        late_send.set_value(ec);
+    };
+    fixture.server.router.get("/hang", [&](auto response, auto) { retained.set_value(response); });
+    fixture.server.router.get("/ready", [](auto response, auto) { response->write("ready"); });
+    fixture.start();
+
+    EXPECT_TRUE(exchange_request(fixture.port, request("/hang")).empty());
+    ASSERT_EQ(response_future.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    auto expired_response = response_future.get();
+
+    io_context context;
+    HTTP replacement(context);
+    const auto endpoint = asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), fixture.port);
+    replacement.connect(endpoint);
+    asio::write(replacement, asio::buffer(request("/ready", false)));
+    const std::string expected = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready";
+    std::string received(expected.size(), '\0');
+    ASSERT_FALSE(read_bytes(context, replacement, asio::buffer(received)));
+    EXPECT_EQ(received, expected);
+
+    expired_response.reset();
+    ASSERT_EQ(late_result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(late_result.get(), error::operation_aborted);
+
+    HTTP rejected(context);
+    rejected.connect(endpoint);
+    error_code ignored;
+    asio::write(rejected, asio::buffer(request("/ready")), ignored);
+    char byte;
+    const auto rejected_error = read_bytes(context, rejected, asio::buffer(&byte, 1));
+    EXPECT_TRUE(rejected_error == error::eof || rejected_error == error::connection_reset);
+
+    asio::write(replacement, asio::buffer(request("/ready")));
+    ASSERT_FALSE(read_bytes(context, replacement, asio::buffer(received)));
+    EXPECT_EQ(received, expected);
+    EXPECT_EQ(read_bytes(context, replacement, asio::buffer(&byte, 1)), error::eof);
+    EXPECT_EQ(exchange_request(fixture.port, request("/ready")), expected);
+  }
+
+  TEST(ServerResponseTest, EmptyIntermediateSendPreservesHandlerDeadline) {
+    std::promise<error_code> sent;
+    auto completion = sent.get_future();
+    std::shared_ptr<Server<HTTP>::Response> retained;
+    test::LoopbackServer fixture;
+    fixture.server.config.timeout_handler = 1;
+    fixture.server.router.get("/empty", [&](auto response, auto) {
+      retained = response;
+      response->send([&](const error_code &ec) { sent.set_value(ec); });
+    });
+    fixture.start();
+    EXPECT_TRUE(exchange_request(fixture.port, request("/empty")).empty());
+    ASSERT_EQ(completion.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    EXPECT_FALSE(completion.get());
+    fixture.stop();
+    retained.reset();
+  }
+
+  TEST(ServerResponseTest, PromptResponseClearsHandlerDeadlineOnKeepAlive) {
+    test::LoopbackServer fixture;
+    fixture.server.config.timeout_handler = 1;
+    fixture.server.router.get("/ready", [](auto response, auto) { response->write("ready"); });
+    fixture.start();
+
+    io_context context;
+    HTTP socket(context);
+    socket.connect({asio::ip::address_v4::loopback(), fixture.port});
+    const std::string expected = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready";
+    std::string received(expected.size(), '\0');
+    asio::write(socket, asio::buffer(request("/ready", false)));
+    ASSERT_FALSE(read_bytes(context, socket, asio::buffer(received)));
+    EXPECT_EQ(received, expected);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    asio::write(socket, asio::buffer(request("/ready")));
+    ASSERT_FALSE(read_bytes(context, socket, asio::buffer(received)));
+    EXPECT_EQ(received, expected);
+  }
+
+  TEST(ServerResponseTest, ZeroDisablesHandlerDeadline) {
+    test::LoopbackServer fixture;
+    fixture.server.config.timeout_handler = 0;
+    fixture.server.config.timeout_content = 1;
+    fixture.server.router.get("/delayed", [&](auto response, auto) {
+      auto delay = std::make_shared<asio::steady_timer>(*fixture.server.io_service, std::chrono::milliseconds(1500));
+      delay->async_wait([response, delay](const error_code &ec) {
+        if(!ec)
+          response->write("ready");
+      });
+    });
+    fixture.start();
+    EXPECT_EQ(exchange_request(fixture.port, request("/delayed")), "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready");
+  }
+
+  TEST(ServerResponseTest, UpgradedSocketOutlastsHandlerDeadline) {
+    std::unique_ptr<HTTP> upgraded;
+    test::LoopbackServer fixture;
+    fixture.server.config.timeout_handler = 1;
+    fixture.server.on_upgrade = [&](auto &socket, auto) {
+      upgraded = std::move(socket);
+      auto delay = std::make_shared<asio::steady_timer>(*fixture.server.io_service, std::chrono::milliseconds(1250));
+      delay->async_wait([&, delay](const error_code &ec) {
+        if(!ec) {
+          error_code write_error;
+          asio::write(*upgraded, asio::buffer("upgraded", 8), write_error);
+          EXPECT_FALSE(write_error);
+          upgraded.reset();
+        }
+      });
+    };
+    fixture.start();
+    EXPECT_EQ(exchange_request(fixture.port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n"),
+              "upgraded");
+    fixture.stop();
+    upgraded.reset();
+  }
+
   TEST(ServerResponseTest, RejectsInvalidHeadersBeforeWritingResponse) {
     test::LoopbackServer fixture;
     const CaseInsensitiveMultimap::value_type invalid_fields[] = {
@@ -81,6 +226,48 @@ namespace {
     fixture.start();
     EXPECT_EQ(exchange_request(fixture.port, request("/events")),
               "HTTP/1.1 200 OK\r\nContent-Type: \tText/Event-Stream \t; charset=utf-8 \r\n\r\ndata: ready\n\n");
+  }
+
+  TEST(ServerResponseTest, EventStreamCanOutlastContentTimeout) {
+    test::LoopbackServer fixture(2);
+    fixture.server.config.timeout_handler = 1;
+    fixture.server.config.timeout_content = 1;
+    fixture.server.router.get("/events", [&](auto response, auto) {
+      response->write(CaseInsensitiveMultimap{{"Content-Type", "text/event-stream"}});
+      *response << "data: first\n\n";
+      response->send([&, response](const error_code &ec) {
+        ASSERT_FALSE(ec) << ec.message();
+        auto delay = std::make_shared<asio::steady_timer>(*fixture.server.io_service, std::chrono::milliseconds(1250));
+        delay->async_wait([response, delay](const error_code &ec) {
+          if(!ec)
+            *response << "data: last\n\n";
+        });
+      });
+    });
+    fixture.start();
+    EXPECT_EQ(exchange_request(fixture.port, request("/events")),
+              "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\ndata: last\n\n");
+  }
+
+  TEST(ServerResponseTest, ResponseSendTimesOutWhenReaderStalls) {
+    std::promise<error_code> completion;
+    auto result = completion.get_future();
+    test::LoopbackServer fixture(2);
+    fixture.server.config.timeout_content = 1;
+    fixture.server.router.get("/large", [&](auto response, auto) {
+      response->write(std::string(8 * 1024 * 1024, 'x'));
+      response->send([&](const error_code &ec) { completion.set_value(ec); });
+    });
+    fixture.start();
+
+    io_context context;
+    HTTP socket(context);
+    socket.open(asio::ip::tcp::v4());
+    socket.set_option(asio::socket_base::receive_buffer_size(4096));
+    socket.connect({asio::ip::address_v4::loopback(), fixture.port});
+    asio::write(socket, asio::buffer(request("/large")));
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(4)), std::future_status::ready);
+    EXPECT_TRUE(result.get());
   }
 
   TEST(ServerResponseTest, FinalSendFollowsQueuedWritesBeforeKeepAlive) {
